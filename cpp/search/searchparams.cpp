@@ -40,6 +40,7 @@ SearchParams::SearchParams()
    rootFpuReductionMax(0.2),
    rootFpuLossProp(0.0),
    rootNumSymmetriesToSample(1),
+   rootUseCyclicSymmetries(false),
    rootSymmetryPruning(false),
    rootDesiredPerChildVisitsCoeff(0.0),
    chosenMoveTemperature(0.0),
@@ -191,6 +192,7 @@ void SearchParams::printParams(std::ostream& out) {
   PRINTPARAM(rootFpuReductionMax);
   PRINTPARAM(rootFpuLossProp);
   PRINTPARAM(rootNumSymmetriesToSample);
+  PRINTPARAM(rootUseCyclicSymmetries);
   PRINTPARAM(rootSymmetryPruning);
 
   PRINTPARAM(rootDesiredPerChildVisitsCoeff);

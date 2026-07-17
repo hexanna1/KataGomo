@@ -1,0 +1,519 @@
+--- openclbackend.cpp
++++ openclbackend.cpp
+@@ -1920,15 +1920,26 @@
+   int fullLen = 0, packedLen = 0;
+   mutable std::unique_ptr<ScratchBuffers> packedBuffers;
+   mutable int packedBatchCapacity = 0;
+-  cl_kernel remapKernel = nullptr;
+-  cl_mem gatherMap = nullptr, scatterMap = nullptr;
++  using CLMem = WrappedWithDeleter<cl_mem,int,clReleaseMemObject>;
++  CLKernel remapKernel;
++  CLMem gatherMap;
++  CLMem scatterMap;
++
++  ScratchBuffers* getPackedScratch(ComputeHandleInternal* handle, int batchSize) const {
++    if(batchSize > packedBatchCapacity) {
++      packedBuffers = std::make_unique<ScratchBuffers>(handle,batchSize,packedLen);
++      packedBatchCapacity = batchSize;
++    }
++    return packedBuffers.get();
++  }
++
+   void remap(ComputeHandleInternal* handle, cl_mem input, cl_mem output, cl_mem mapping,
+              int fromLen, int toLen, int planes) const {
+-    clSetKernelArg(remapKernel,0,sizeof(cl_mem),&input);
+-    clSetKernelArg(remapKernel,1,sizeof(cl_mem),&output);
+-    clSetKernelArg(remapKernel,2,sizeof(cl_mem),&mapping);
+-    clSetKernelArg(remapKernel,3,sizeof(int),&fromLen);
+-    clSetKernelArg(remapKernel,4,sizeof(int),&toLen);
++    CHECK_ERR(clSetKernelArg(remapKernel,0,sizeof(cl_mem),&input));
++    CHECK_ERR(clSetKernelArg(remapKernel,1,sizeof(cl_mem),&output));
++    CHECK_ERR(clSetKernelArg(remapKernel,2,sizeof(cl_mem),&mapping));
++    CHECK_ERR(clSetKernelArg(remapKernel,3,sizeof(int),&fromLen));
++    CHECK_ERR(clSetKernelArg(remapKernel,4,sizeof(int),&toLen));
+     size_t n = (size_t)toLen * planes;
+     cl_int err = clEnqueueNDRangeKernel(handle->commandQueue,remapKernel,1,nullptr,&n,nullptr,0,nullptr,nullptr);
+     CHECK_ERR(err);
+@@ -1945,13 +1956,26 @@
+     int trunkChannels,
+     int nnX,
+     int nnY,
+-    bool useFP16
++    bool useFP16,
++    const vector<int>& inheritedPoints = {},
++    bool packOuterY = false
+   );
+-  ~BlockStack();
+ 
+   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const;
+ 
+   void apply(
++    ComputeHandleInternal* handle,
++    ScratchBuffers* scratch,
++    int batchSize,
++    cl_mem trunk,
++    cl_mem trunkScratch,
++    cl_mem mask,
++    cl_mem maskSum,
++    cl_mem convWorkspace,
++    cl_mem convWorkspace2
++  ) const;
++
++  void applyBlocks(
+     ComputeHandleInternal* handle,
+     ScratchBuffers* scratch,
+     int batchSize,
+@@ -1979,11 +2003,12 @@
+     const NestedBottleneckResidualBlockDesc* desc,
+     int nnX,
+     int nnY,
+-    bool useFP16
++    bool useFP16,
++    const vector<int>& packedPoints
+   ) :
+     name(desc->name),
+     normActConv1(handle,&desc->preBN,&desc->preActivation,&desc->preConv,nnX,nnY,useFP16),
+-    blocks(handle,desc->blocks,desc->numBlocks,desc->preConv.outChannels,nnX,nnY,useFP16),
++    blocks(handle,desc->blocks,desc->numBlocks,desc->preConv.outChannels,nnX,nnY,useFP16,packedPoints),
+     normActConv2(handle,&desc->postBN,&desc->postActivation,&desc->postConv,nnX,nnY,useFP16),
+     paddedNNXYLen(handle->paddedNNXYLen)
+   {
+@@ -2867,6 +2892,23 @@
+ 
+ 
+ //--------------------------------------------------------------
++
++static bool isPointwise(const ConvLayerDesc& conv) {
++  return conv.convXSize == 1 && conv.convYSize == 1;
++}
++
++static bool canPackYStack(const vector<pair<int,unique_ptr_void>>& blocks) {
++  return !blocks.empty() && std::all_of(blocks.begin(), blocks.end(), [](const auto& block) {
++    if(block.first == TRANSFORMER_ATTENTION_BLOCK_KIND)
++      return !static_cast<const TransformerAttentionDesc*>(block.second.get())->graphAttention;
++    if(block.first == TRANSFORMER_FFN_BLOCK_KIND)
++      return true;
++    if(block.first != NESTED_BOTTLENECK_BLOCK_KIND)
++      return false;
++    const auto* nested = static_cast<const NestedBottleneckResidualBlockDesc*>(block.second.get());
++    return isPointwise(nested->preConv) && isPointwise(nested->postConv) && canPackYStack(nested->blocks);
++  });
++}
+ 
+ BlockStack::BlockStack(
+   ComputeHandleInternal* handle,
+@@ -2875,7 +2917,9 @@
+   int trunkChannels,
+   int nnX,
+   int nnY,
+-  bool useFP16
++  bool useFP16,
++  const vector<int>& inheritedPoints,
++  bool packOuterY
+ ) :
+   numBlocks(nBlocks),
+   trunkNumChannels(trunkChannels),
+@@ -2884,15 +2928,16 @@
+ {
+   testAssert(descBlocks.size() == numBlocks);
+   fullLen = handle->paddedNNXYLen;
+-  vector<int> gather;
+-  const bool packY = handle->computeContext->packY && nnXLen == nnYLen &&
++  Global::CustomScopeGuard restoreSpatialLen([&]() { handle->paddedNNXYLen = fullLen; });
++  vector<int> gather = inheritedPoints;
++  const bool packInnerY = handle->computeContext->packY && nnXLen == nnYLen &&
+     !descBlocks.empty() && descBlocks[0].first == TRANSFORMER_ATTENTION_BLOCK_KIND &&
+     std::all_of(descBlocks.begin(), descBlocks.end(), [](const auto& block) {
+       return block.first == TRANSFORMER_ATTENTION_BLOCK_KIND || block.first == TRANSFORMER_FFN_BLOCK_KIND;
+     });
+   const bool graphAttention = !descBlocks.empty() && descBlocks[0].first == TRANSFORMER_ATTENTION_BLOCK_KIND &&
+     static_cast<const TransformerAttentionDesc*>(descBlocks[0].second.get())->graphAttention;
+-  if(graphAttention || packY) {
++  if(inheritedPoints.empty() && (graphAttention || packInnerY || packOuterY)) {
+     if(graphAttention)
+       gather = BentYGraph::geometry(nnXLen).points;
+     else {
+@@ -2907,8 +2952,14 @@
+                                                   handle->usingFP16TensorCoresFor1x1);
+     gather.resize(packedLen, -1);
+     cl_int err;
+-    gatherMap = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,gather.size()*sizeof(int),gather.data(),&err); CHECK_ERR(err);
+-    scatterMap = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,scatter.size()*sizeof(int),scatter.data(),&err); CHECK_ERR(err);
++    cl_mem gatherBuffer = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
++                                         gather.size()*sizeof(int),gather.data(),&err);
++    CHECK_ERR(err);
++    gatherMap = gatherBuffer;
++    cl_mem scatterBuffer = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
++                                          scatter.size()*sizeof(int),scatter.data(),&err);
++    CHECK_ERR(err);
++    scatterMap = scatterBuffer;
+     // Move storage bits directly, including FP16 subnormals.
+     const char* source = R"CLC(
+       #if PRECISION_STORAGE == 16
+@@ -2921,12 +2972,14 @@
+         b[i] = j < 0 ? 0 : a[(i / toLen) * fromLen + j];
+       }
+     )CLC";
+-    cl_program prog=clCreateProgramWithSource(handle->clContext,1,&source,nullptr,&err); CHECK_ERR(err);
+-    const char* remapOptions = handle->usingFP16Storage ? OpenCLKernels::fp16StorageDefine.c_str() : "";
+-    err=clBuildProgram(prog,1,&handle->deviceId,remapOptions,nullptr,nullptr); CHECK_ERR(err);
+-    remapKernel=clCreateKernel(prog,"remap",&err); CHECK_ERR(err);
+-    clReleaseProgram(prog);
+-    handle->paddedNNXYLen=packedLen;
++    const string remapOptions = handle->usingFP16Storage ? OpenCLKernels::fp16StorageDefine : "";
++    CLProgram program = OpenCLHelpers::compileProgram(
++      "packedRemapProgram",handle->clContext,{handle->deviceId},source,remapOptions
++    );
++    cl_kernel kernel = clCreateKernel(program,"remap",&err);
++    CHECK_ERR(err);
++    remapKernel = kernel;
++    handle->paddedNNXYLen = packedLen;
+   }
+ 
+   for(int i = 0; i<numBlocks; i++) {
+@@ -2964,7 +3017,8 @@
+           blockDesc,
+           nnXLen,
+           nnYLen,
+-          useFP16
++          useFP16,
++          gather
+         )
+       );
+       blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND,std::move(blockPtr));
+@@ -2987,15 +3041,8 @@
+       ASSERT_UNREACHABLE;
+     }
+   }
+-  handle->paddedNNXYLen=fullLen;
+ }
+ 
+-BlockStack::~BlockStack() {
+-  if(remapKernel) clReleaseKernel(remapKernel);
+-  if(gatherMap) clReleaseMemObject(gatherMap);
+-  if(scatterMap) clReleaseMemObject(scatterMap);
+-}
+-
+ ConvWorkspaceEltsNeeded BlockStack::requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
+   ConvWorkspaceEltsNeeded maxElts;
+ 
+@@ -3038,24 +3085,35 @@
+   cl_mem convWorkspace,
+   cl_mem convWorkspace2
+ ) const {
+-  cl_mem originalTrunk=trunk;
+-  std::unique_ptr<SizedBuf<cl_mem>> packed, packedScratch, packedMask;
+-  if(packedLen) {
+-    if(batchSize > packedBatchCapacity) {
+-      packedBuffers = std::make_unique<ScratchBuffers>(handle, batchSize, packedLen);
+-      packedBatchCapacity = batchSize;
+-    }
+-    scratch = packedBuffers.get();
+-    packed=std::make_unique<SizedBuf<cl_mem>>(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
+-    packedScratch=std::make_unique<SizedBuf<cl_mem>>(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
+-    packedMask=std::make_unique<SizedBuf<cl_mem>>(scratch->allocator,scratch->getBufSizeXY(1));
+-    remap(handle,trunk,packed->buf,gatherMap,fullLen,packedLen,batchSize*trunkNumChannels);
+-    remap(handle,mask,packedMask->buf,gatherMap,fullLen,packedLen,batchSize);
+-    trunk=packed->buf; trunkScratch=packedScratch->buf; mask=packedMask->buf;
++  if(packedLen == 0) {
++    applyBlocks(handle,scratch,batchSize,trunk,trunkScratch,mask,maskSum,convWorkspace,convWorkspace2);
++    return;
+   }
++
++  scratch = getPackedScratch(handle,batchSize);
++  SizedBuf<cl_mem> packed(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
++  SizedBuf<cl_mem> packedScratch(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
++  SizedBuf<cl_mem> packedMask(scratch->allocator,scratch->getBufSizeXY(1));
++  remap(handle,trunk,packed.buf,gatherMap,fullLen,packedLen,batchSize*trunkNumChannels);
++  remap(handle,mask,packedMask.buf,gatherMap,fullLen,packedLen,batchSize);
++  applyBlocks(handle,scratch,batchSize,packed.buf,packedScratch.buf,packedMask.buf,maskSum,convWorkspace,convWorkspace2);
++  remap(handle,packed.buf,trunk,scatterMap,packedLen,fullLen,batchSize*trunkNumChannels);
++}
++
++void BlockStack::applyBlocks(
++  ComputeHandleInternal* handle,
++  ScratchBuffers* scratch,
++  int batchSize,
++  cl_mem trunk,
++  cl_mem trunkScratch,
++  cl_mem mask,
++  cl_mem maskSum,
++  cl_mem convWorkspace,
++  cl_mem convWorkspace2
++) const {
+   for(int i = 0; i<blocks.size(); i++) {
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask, packedLen);
++    debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask, packedLen > 0 ? packedLen : fullLen);
+ #endif
+ 
+     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
+@@ -3112,7 +3170,6 @@
+     }
+ 
+   }
+-  if(packedLen) remap(handle,trunk,originalTrunk,scatterMap,packedLen,fullLen,batchSize*trunkNumChannels);
+ }
+ 
+ //--------------------------------------------------------------
+@@ -3183,6 +3240,7 @@
+   std::unique_ptr<ConvLayer> initialConv;
+   std::unique_ptr<MatMulLayer> initialMatMul;
+   std::unique_ptr<SGFMetadataEncoder> sgfMetadataEncoder;
++  const bool keepPacked;
+   const BlockStack blocks;
+   std::unique_ptr<BatchNormLayer> trunkTipBN;
+   std::unique_ptr<RMSNormLayer> trunkTipRMSNorm;
+@@ -3197,7 +3255,8 @@
+     int maxBatchSize,
+     int nnX,
+     int nnY,
+-    bool useFP16
++    bool useFP16,
++    bool keepPacked_
+   ) :
+     name(desc->name),
+     modelVersion(desc->modelVersion),
+@@ -3209,7 +3268,8 @@
+     nnXLen(nnX),
+     nnYLen(nnY),
+     paddedNNXYLen(handle->paddedNNXYLen),
+-    blocks(handle,desc->blocks,desc->numBlocks,desc->trunkNumChannels,nnX,nnY,useFP16)
++    keepPacked(keepPacked_),
++    blocks(handle,desc->blocks,desc->numBlocks,desc->trunkNumChannels,nnX,nnY,useFP16,{},keepPacked)
+   {
+     checkBufferSize(maxBatchSize,nnXLen,nnYLen,trunkNumChannels);
+     checkBufferSize(maxBatchSize,nnXLen,nnYLen,midNumChannels);
+@@ -3222,6 +3282,9 @@
+       sgfMetadataEncoder = std::make_unique<SGFMetadataEncoder>(handle,&desc->sgfMetadataEncoder);
+       testAssert(sgfMetadataEncoder->mul3.outChannels == initialMatMul->outChannels);
+     }
++    Global::CustomScopeGuard restoreSpatialLen([&]() { handle->paddedNNXYLen = paddedNNXYLen; });
++    if(keepPacked)
++      handle->paddedNNXYLen = blocks.packedLen;
+     if(desc->trunkNormKind == TRUNK_NORM_KIND_STANDARD) {
+       trunkTipBN = std::make_unique<BatchNormLayer>(handle,&desc->trunkTipBN,&desc->trunkTipActivation,useFP16);
+     }
+@@ -3243,7 +3306,7 @@
+     return maxElts;
+   }
+ 
+-  void apply(
++  void applyStem(
+     ComputeHandleInternal* handle,
+     ScratchBuffers* scratch,
+     int batchSize,
+@@ -3252,37 +3315,49 @@
+     cl_mem inputMeta,
+     cl_mem trunk,
+     cl_mem mask,
+-    cl_mem maskSum,
+     cl_mem convWorkspace,
+     cl_mem convWorkspace2
+   ) const {
+ 
+-    SizedBuf<cl_mem> trunkScratch(scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
++    SizedBuf<cl_mem> bias(scratch->allocator, scratch->getBufSizeFloat(trunkNumChannels));
+ 
+     initialConv->apply(handle,batchSize,input,trunk,convWorkspace,convWorkspace2);
+ 
+     #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D(string("Initial bin features"), handle, input, batchSize, initialConv->inChannels);
+-    debugPrint3D(string("After initial conv"), handle, trunk, batchSize, trunkNumChannels);
++    debugPrint3D(string("Initial bin features"), handle, input, batchSize, initialConv->inChannels, mask, paddedNNXYLen);
++    debugPrint3D(string("After initial conv"), handle, trunk, batchSize, trunkNumChannels, mask, paddedNNXYLen);
+     #endif
+ 
+-    //Feed the matmul into trunkScratch, which will certainly be a big enough buffer
+-    initialMatMul->apply(handle,batchSize,inputGlobal,trunkScratch.buf);
++    initialMatMul->apply(handle,batchSize,inputGlobal,bias.buf);
+     //Then accumulate it into trunk, broadcasting during the process
+-    addChannelBiases(handle, trunk, trunkScratch.buf, batchSize * trunkNumChannels, paddedNNXYLen);
++    addChannelBiases(handle, trunk, bias.buf, batchSize * trunkNumChannels, paddedNNXYLen);
+ 
+     if(sgfMetadataEncoder != nullptr) {
+       testAssert(inputMeta != NULL);
+-      //Feed the result into trunkScratch
+-      sgfMetadataEncoder->apply(handle,scratch,batchSize,inputMeta,trunkScratch.buf);
++      sgfMetadataEncoder->apply(handle,scratch,batchSize,inputMeta,bias.buf);
+       //Then accumulate it into trunk, broadcasting during the process
+-      addChannelBiases(handle, trunk, trunkScratch.buf, batchSize * trunkNumChannels, paddedNNXYLen);
++      addChannelBiases(handle, trunk, bias.buf, batchSize * trunkNumChannels, paddedNNXYLen);
+     }
+     else {
+       testAssert(inputMeta == NULL);
+     }
++  }
+ 
+-    blocks.apply(handle,scratch,batchSize,trunk,trunkScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
++  void applyBlocks(
++    ComputeHandleInternal* handle,
++    ScratchBuffers* scratch,
++    int batchSize,
++    cl_mem trunk,
++    cl_mem mask,
++    cl_mem maskSum,
++    cl_mem convWorkspace,
++    cl_mem convWorkspace2
++  ) const {
++    SizedBuf<cl_mem> trunkScratch(scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
++    if(keepPacked)
++      blocks.applyBlocks(handle,scratch,batchSize,trunk,trunkScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
++    else
++      blocks.apply(handle,scratch,batchSize,trunk,trunkScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
+ 
+     if(trunkNormKind == TRUNK_NORM_KIND_STANDARD) {
+       trunkTipBN->apply(handle,batchSize,trunk,trunk,mask);
+@@ -3293,7 +3368,8 @@
+     }
+ 
+     #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D(string("Trunk tip"), handle, trunk, batchSize, trunkNumChannels);
++    debugPrint3D(string("Trunk tip"), handle, trunk, batchSize, trunkNumChannels, mask,
++                 keepPacked ? blocks.packedLen : paddedNNXYLen);
+     #endif
+   }
+ 
+@@ -3391,8 +3467,8 @@
+     gpoolToBiasMul->apply(handle,batchSize,gpoolConcat.buf,gpoolBias.buf);
+ 
+     #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D(string("p1 pre-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels);
+-    debugPrint3D(string("g1 pre-gpool"), handle, gpoolOut.buf, batchSize, g1Channels);
++    debugPrint3D(string("p1 pre-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels, mask, paddedNNXYLen);
++    debugPrint3D(string("g1 pre-gpool"), handle, gpoolOut.buf, batchSize, g1Channels, mask, paddedNNXYLen);
+     debugPrint2D(string("g1 pooled"), handle, gpoolConcat.buf, batchSize, g1Channels*3);
+     debugPrint2D(string("g1 biases"), handle, gpoolBias.buf, batchSize, p1Channels);
+     #endif
+@@ -3412,8 +3488,8 @@
+     }
+ 
+     #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D(string("p1 after-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels);
+-    debugPrint3D(string("p2"), handle, policy, batchSize, p2Channels);
++    debugPrint3D(string("p1 after-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels, mask, paddedNNXYLen);
++    debugPrint3D(string("p2"), handle, policy, batchSize, p2Channels, mask, paddedNNXYLen);
+     debugPrint2D(string("p2pass"), handle, policyPass, batchSize, 1);
+     #endif
+   }
+@@ -3518,9 +3594,9 @@
+     sv3Bias->apply(handle,batchSize,scoreValue);
+ 
+     #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D(string("v1"), handle, v1Out.buf, batchSize, v1Channels);
+-    debugPrint2D(string("v1 pooled"), handle, v1Mean.buf, batchSize, v1Channels);
+-    debugPrint2D(string("v2"), handle, v2Out.buf, batchSize, v1Channels);
++    debugPrint3D(string("v1"), handle, v1Out.buf, batchSize, v1Channels, mask, paddedNNXYLen);
++    debugPrint2D(string("v1 pooled"), handle, v1Mean.buf, batchSize, v1Channels*3);
++    debugPrint2D(string("v2"), handle, v2Out.buf, batchSize, v2Channels);
+     #endif
+ 
+     vOwnershipConv->apply(handle,batchSize,v1Out.buf,ownership,convWorkspace,convWorkspace2);
+@@ -3637,7 +3713,14 @@
+     checkBufferSize(maxBatchSize,nnXLen,nnYLen,numOwnershipChannels);
+ 
+     bool useFP16 = handle->usingFP16Storage;
+-    trunk = std::make_unique<Trunk>(handle,&desc->trunk,maxBatchSize,nnXLen,nnYLen,useFP16);
++    const bool keepPacked = handle->computeContext->packY && nnXLen == nnYLen &&
++      isPointwise(desc->policyHead.p1Conv) && isPointwise(desc->policyHead.g1Conv) &&
++      isPointwise(desc->policyHead.p2Conv) && isPointwise(desc->valueHead.v1Conv) &&
++      isPointwise(desc->valueHead.vOwnershipConv) && canPackYStack(desc->trunk.blocks);
++    trunk = std::make_unique<Trunk>(handle,&desc->trunk,maxBatchSize,nnXLen,nnYLen,useFP16,keepPacked);
++    Global::CustomScopeGuard restoreSpatialLen([&]() { handle->paddedNNXYLen = paddedNNXYLen; });
++    if(keepPacked)
++      handle->paddedNNXYLen = trunk->blocks.packedLen;
+     policyHead = std::make_unique<PolicyHead>(handle,&desc->policyHead,nnXLen,nnYLen,useFP16);
+     valueHead = std::make_unique<ValueHead>(handle,&desc->valueHead,nnXLen,nnYLen,useFP16);
+   }
+@@ -3701,46 +3784,53 @@
+ 
+     computeMaskSums(handle,mask,maskSum,batchSize,paddedNNXYLen);
+ 
+-    trunk->apply(
+-      handle,
+-      scratch,
+-      batchSize,
+-      input,
+-      inputGlobal,
+-      inputMeta,
+-      trunkBuf,
+-      mask,
+-      maskSum,
+-      convWorkspace,
+-      convWorkspace2
+-    );
+-    policyHead->apply(
+-      handle,
+-      scratch,
+-      batchSize,
+-      mask,
+-      maskSum,
+-      trunkBuf,
+-      policyPass,
+-      policy,
+-      convWorkspace,
+-      convWorkspace2
+-    );
+-    valueHead->apply(
+-      handle,
+-      scratch,
+-      batchSize,
+-      mask,
+-      maskSum,
+-      trunkBuf,
+-      value,
+-      scoreValue,
+-      ownership,
+-      convWorkspace,
+-      convWorkspace2
+-    );
++    trunk->applyStem(handle,scratch,batchSize,input,inputGlobal,inputMeta,trunkBuf,mask,convWorkspace,convWorkspace2);
++
++    if(!trunk->keepPacked) {
++      applyTrunkAndHeads(handle,scratch,batchSize,trunkBuf,mask,maskSum,policyPass,policy,
++                         value,scoreValue,ownership,convWorkspace,convWorkspace2);
++      return;
++    }
++
++    // The pointwise trunk and heads share one packed layout. The dense mask sum
++    // still gives the exact playable area of each row on a mixed-size batch.
++    const auto& blocks = trunk->blocks;
++    scratch = blocks.getPackedScratch(handle,batchSize);
++    SizedBuf<cl_mem> packedTrunk(scratch->allocator,scratch->getBufSizeXY(trunk->trunkNumChannels));
++    SizedBuf<cl_mem> packedMask(scratch->allocator,scratch->getBufSizeXY(1));
++    SizedBuf<cl_mem> packedPolicy(scratch->allocator,scratch->getBufSizeXY(policyHead->p2Channels));
++    SizedBuf<cl_mem> packedOwnership(scratch->allocator,scratch->getBufSizeXY(valueHead->ownershipChannels));
++    blocks.remap(handle,trunkBuf,packedTrunk.buf,blocks.gatherMap,paddedNNXYLen,blocks.packedLen,
++                 batchSize*trunk->trunkNumChannels);
++    blocks.remap(handle,mask,packedMask.buf,blocks.gatherMap,paddedNNXYLen,blocks.packedLen,batchSize);
++    applyTrunkAndHeads(handle,scratch,batchSize,packedTrunk.buf,packedMask.buf,maskSum,policyPass,packedPolicy.buf,
++                       value,scoreValue,packedOwnership.buf,convWorkspace,convWorkspace2);
++    blocks.remap(handle,packedPolicy.buf,policy,blocks.scatterMap,blocks.packedLen,paddedNNXYLen,
++                 batchSize*policyHead->p2Channels);
++    blocks.remap(handle,packedOwnership.buf,ownership,blocks.scatterMap,blocks.packedLen,paddedNNXYLen,
++                 batchSize*valueHead->ownershipChannels);
+   }
+ 
++  void applyTrunkAndHeads(
++    ComputeHandleInternal* handle,
++    ScratchBuffers* scratch,
++    int batchSize,
++    cl_mem trunkBuf,
++    cl_mem mask,
++    cl_mem maskSum,
++    cl_mem policyPass,
++    cl_mem policy,
++    cl_mem value,
++    cl_mem scoreValue,
++    cl_mem ownership,
++    cl_mem convWorkspace,
++    cl_mem convWorkspace2
++  ) const {
++    trunk->applyBlocks(handle,scratch,batchSize,trunkBuf,mask,maskSum,convWorkspace,convWorkspace2);
++    policyHead->apply(handle,scratch,batchSize,mask,maskSum,trunkBuf,policyPass,policy,convWorkspace,convWorkspace2);
++    valueHead->apply(handle,scratch,batchSize,mask,maskSum,trunkBuf,value,scoreValue,ownership,convWorkspace,convWorkspace2);
++  }
++
+ };
+ 
+ //--------------------------------------------------------------

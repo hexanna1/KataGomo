@@ -48,6 +48,7 @@ struct NNResultBuf {
   bool hasResult;
   int boardXSizeForServer;
   int boardYSizeForServer;
+  BoardShape boardShapeForServer;
   int rowSpatialSize;
   int rowGlobalSize;
   float* rowSpatial;
@@ -99,7 +100,8 @@ class NNEvaluator {
     const std::vector<int>& gpuIdxByServerThread,
     const std::string& randSeed,
     bool doRandomize,
-    int defaultSymmetry
+    int defaultSymmetry,
+    BoardShape boardShape
   );
   ~NNEvaluator();
 

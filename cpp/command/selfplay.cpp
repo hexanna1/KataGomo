@@ -39,21 +39,30 @@ int MainCmds::selfplay(const vector<string>& args) {
   ConfigParser cfg;
   string modelsDir;
   string outputDir;
+  string drainFile;
+  string resultFile;
   int64_t maxGamesTotal = ((int64_t)1) << 62;
   try {
     KataGoCommandLine cmd("Generate training data via self play.");
     cmd.addConfigFileArg("","");
+    cmd.addOverrideConfigArg();
 
     TCLAP::ValueArg<string> modelsDirArg("","models-dir","Dir to poll and load models from",true,string(),"DIR");
     TCLAP::ValueArg<string> outputDirArg("","output-dir","Dir to output files",true,string(),"DIR");
     TCLAP::ValueArg<string> maxGamesTotalArg("","max-games-total","Terminate after this many games",false,string(),"NGAMES");
+    TCLAP::ValueArg<string> drainFileArg("","drain-file","Finish active games and exit when this file appears",false,string(),"FILE");
+    TCLAP::ValueArg<string> resultFileArg("","result-file","Write the completed game count after flushing replay",false,string(),"FILE");
     cmd.add(modelsDirArg);
     cmd.add(outputDirArg);
     cmd.add(maxGamesTotalArg);
+    cmd.add(drainFileArg);
+    cmd.add(resultFileArg);
     cmd.parseArgs(args);
 
     modelsDir = modelsDirArg.getValue();
     outputDir = outputDirArg.getValue();
+    drainFile = drainFileArg.getValue();
+    resultFile = resultFileArg.getValue();
     string maxGamesTotalStr = maxGamesTotalArg.getValue();
     if(maxGamesTotalStr != "") {
       bool suc = Global::tryStringToInt64(maxGamesTotalStr,maxGamesTotal);
@@ -119,12 +128,6 @@ int MainCmds::selfplay(const vector<string>& args) {
   const int maxBoardYSizeUsed = gameRunner->getGameInitializer()->getMaxBoardYSize();
 
   Setup::initializeSession(cfg);
-
-  //Done loading!
-  //------------------------------------------------------------------------------------
-  logger.write("Loaded all config stuff, starting self play");
-  if(!logger.isLoggingToStdout())
-    cout << "Loaded all config stuff, starting self play" << endl;
 
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
@@ -240,15 +243,34 @@ int MainCmds::selfplay(const vector<string>& args) {
   //Check for unused config keys
   cfg.warnUnusedKeys(cerr,&logger);
 
-  //Shared across all game loop threads
-  std::atomic<int64_t> numGamesStarted(0);
+  logger.write("Loaded all config stuff, starting self play");
+  if(!logger.isLoggingToStdout())
+    cout << "Loaded all config stuff, starting self play" << endl;
+
+  //Only game assignment observes a drain. Searches continue to use the immediate stop flag.
+  std::mutex gameStartMutex;
+  int64_t numGamesStarted = 0;
+  bool drainRequested = false;
+  auto tryStartGame = [&]() {
+    std::lock_guard<std::mutex> lock(gameStartMutex);
+    if(shouldStop.load() || drainRequested || numGamesStarted >= maxGamesTotal)
+      return false;
+    if(!drainFile.empty() && FileUtils::exists(drainFile)) {
+      drainRequested = true;
+      logger.write("Drain requested, finishing active games");
+      return false;
+    }
+    numGamesStarted++;
+    return true;
+  };
+  std::atomic<int64_t> numGamesCompleted(0);
   auto gameLoop = [
     &gameRunner,
     &manager,
     &logger,
     switchNetsMidGame,
-    &numGamesStarted,
-    maxGamesTotal,
+    &tryStartGame,
+    &numGamesCompleted,
     &baseParams,
     &gameSeedBase
   ](int threadIdx) {
@@ -259,9 +281,7 @@ int MainCmds::selfplay(const vector<string>& args) {
 
     string prevModelName;
     Rand thisLoopSeedRand;
-    while(true) {
-      if(shouldStop.load())
-        break;
+    while(tryStartGame()) {
       NNEvaluator* nnEval = manager->acquireLatest();
       assert(nnEval != NULL);
 
@@ -288,39 +308,34 @@ int MainCmds::selfplay(const vector<string>& args) {
         return nnEval;
       };
 
-      FinishedGameData* gameData = NULL;
+      manager->countOneGameStarted(nnEval);
+      MatchPairer::BotSpec botSpecB;
+      botSpecB.botIdx = 0;
+      botSpecB.botName = nnEval->getModelName();
+      botSpecB.nnEval = nnEval;
+      botSpecB.baseParams = baseParams;
+      MatchPairer::BotSpec botSpecW = botSpecB;
 
-      int64_t gameIdx = numGamesStarted.fetch_add(1,std::memory_order_acq_rel);
-      if(gameIdx < maxGamesTotal) {
-        manager->countOneGameStarted(nnEval);
-        MatchPairer::BotSpec botSpecB;
-        botSpecB.botIdx = 0;
-        botSpecB.botName = nnEval->getModelName();
-        botSpecB.nnEval = nnEval;
-        botSpecB.baseParams = baseParams;
-        MatchPairer::BotSpec botSpecW = botSpecB;
-
-        string seed = gameSeedBase + ":" + Global::uint64ToHexString(thisLoopSeedRand.nextUInt64());
-        gameData = gameRunner->runGame(
-          seed, botSpecB, botSpecW, NULL, logger,
-          shouldStopFunc,
-          shouldPause,
-          (switchNetsMidGame ? checkForNewNNEval : nullptr),
-          nullptr,
-          nullptr
-        );
-      }
+      string seed = gameSeedBase + ":" + Global::uint64ToHexString(thisLoopSeedRand.nextUInt64());
+      FinishedGameData* gameData = gameRunner->runGame(
+        seed, botSpecB, botSpecW, NULL, logger,
+        shouldStopFunc,
+        shouldPause,
+        (switchNetsMidGame ? checkForNewNNEval : nullptr),
+        nullptr,
+        nullptr
+      );
 
       //NULL gamedata will happen when the game is interrupted by shouldStop, which means we should also stop.
-      //Or when we run out of total games.
-      bool shouldContinue = gameData != NULL;
       //Note that if we've gotten a newNNEval, we're actually pushing the game as data for the new one, rather than the old one!
-      if(gameData != NULL)
+      if(gameData != NULL) {
         manager->enqueueDataToWrite(nnEval,gameData);
+        numGamesCompleted.fetch_add(1,std::memory_order_relaxed);
+      }
 
       manager->release(nnEval);
 
-      if(!shouldContinue)
+      if(gameData == NULL)
         break;
     }
 
@@ -387,6 +402,19 @@ int MainCmds::selfplay(const vector<string>& args) {
   //Delete and clean up everything else
   NeuralNet::globalCleanup();
   delete gameRunner;
+
+  if(!resultFile.empty()) {
+    //A request can arrive after workers exhaust the quota, while the writer is still flushing.
+    const bool drained = sigReceived.load() || drainRequested || (!drainFile.empty() && FileUtils::exists(drainFile));
+    const string temporary = resultFile + ".tmp";
+    ofstream result;
+    FileUtils::open(result,temporary);
+    result << "{\"completed\":" << numGamesCompleted.load() << ",\"drained\":" << (drained ? "true" : "false") << "}\n";
+    result.close();
+    if(!result)
+      throw IOError("Could not write selfplay result to " + temporary);
+    FileUtils::rename(temporary,resultFile);
+  }
 
   if(sigReceived.load())
     logger.write("Exited cleanly after signal");

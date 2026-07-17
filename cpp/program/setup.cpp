@@ -18,6 +18,7 @@ std::vector<std::string> Setup::getBackendPrefixes() {
   prefixes.push_back("trt");
   prefixes.push_back("opencl");
   prefixes.push_back("eigen");
+  prefixes.push_back("native");
   prefixes.push_back("dummybackend");
   return prefixes;
 }
@@ -85,6 +86,8 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
   string backendPrefix = "trt";
   #elif defined(USE_OPENCL_BACKEND)
   string backendPrefix = "opencl";
+  #elif defined(USE_NATIVE_BACKEND)
+  string backendPrefix = "native";
   #elif defined(USE_EIGEN_BACKEND)
   string backendPrefix = "eigen";
   #else
@@ -259,9 +262,11 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
     else if(cfg.contains("useNHWC"))
       useNHWCMode = cfg.getEnabled("useNHWC");
 
+    const BoardShape boardShape = cfg.contains("boardShape") ? BoardShapeIO::parse(cfg.getString("boardShape")) : Board::DEFAULT_SHAPE;
     int forcedSymmetry = -1;
-    if(setupFor != SETUP_FOR_DISTRIBUTED && cfg.contains("nnForcedSymmetry"))
-      forcedSymmetry = cfg.getInt("nnForcedSymmetry",0,SymmetryHelpers::NUM_SYMMETRIES-1);
+    if(setupFor != SETUP_FOR_DISTRIBUTED && cfg.contains("nnForcedSymmetry")) {
+      forcedSymmetry = cfg.getInt("nnForcedSymmetry",0,SymmetryHelpers::numSymmetries(boardShape)-1);
+    }
 
     logger.write(
       "After dedups: nnModelFile" + idxStr + " = " + nnModelFile
@@ -337,7 +342,8 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
       gpuIdxByServerThread,
       nnRandSeed,
       (forcedSymmetry >= 0 ? false : nnRandomize),
-      defaultSymmetry
+      defaultSymmetry,
+      boardShape
     );
 
     nnEval->spawnServerThreads();
@@ -534,6 +540,8 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("rootNumSymmetriesToSample"+idxStr)) params.rootNumSymmetriesToSample = cfg.getInt("rootNumSymmetriesToSample"+idxStr, 1, SymmetryHelpers::NUM_SYMMETRIES);
     else if(cfg.contains("rootNumSymmetriesToSample"))   params.rootNumSymmetriesToSample = cfg.getInt("rootNumSymmetriesToSample",        1, SymmetryHelpers::NUM_SYMMETRIES);
     else                                                 params.rootNumSymmetriesToSample = 1;
+    if(cfg.contains("rootUseCyclicSymmetries"+idxStr)) params.rootUseCyclicSymmetries = cfg.getBool("rootUseCyclicSymmetries"+idxStr);
+    else if(cfg.contains("rootUseCyclicSymmetries"))   params.rootUseCyclicSymmetries = cfg.getBool("rootUseCyclicSymmetries");
     if(cfg.contains("rootSymmetryPruning"+idxStr)) params.rootSymmetryPruning = cfg.getBool("rootSymmetryPruning"+idxStr);
     else if(cfg.contains("rootSymmetryPruning"))   params.rootSymmetryPruning = cfg.getBool("rootSymmetryPruning");
     else                                           params.rootSymmetryPruning = (setupFor == SETUP_FOR_ANALYSIS || setupFor == SETUP_FOR_GTP);
@@ -741,6 +749,7 @@ vector<pair<set<string>,set<string>>> Setup::getMutexKeySets() {
 }
 
 std::vector<std::unique_ptr<PatternBonusTable>> Setup::loadAvoidSgfPatternBonusTables(ConfigParser& cfg, Logger& logger) {
+  const BoardShape boardShape = cfg.contains("boardShape") ? BoardShapeIO::parse(cfg.getString("boardShape")) : Board::DEFAULT_SHAPE;
   vector<SearchParams> paramss;
   int numBots = 1;
   if(cfg.contains("numBots"))
@@ -776,7 +785,7 @@ std::vector<std::unique_ptr<PatternBonusTable>> Setup::loadAvoidSgfPatternBonusT
         if(patternBonusTable == nullptr)
           patternBonusTable = std::make_unique<PatternBonusTable>();
         string logSource = "bot " + idxStr;
-        patternBonusTable->avoidRepeatedSgfMoves(sgfDirs,penalty,lambda,minTurnNumber,maxFiles,allowedPlayerNames,logger,logSource);
+        patternBonusTable->avoidRepeatedSgfMoves(sgfDirs,penalty,lambda,minTurnNumber,maxFiles,allowedPlayerNames,logger,logSource,boardShape);
       }
     }
     tables.push_back(std::move(patternBonusTable));

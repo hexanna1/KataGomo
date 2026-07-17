@@ -64,6 +64,9 @@ namespace NeuralNet {
     enabled_t useFP16Mode,
     enabled_t useNHWCMode,
     const LoadedModel* loadedModel
+#if defined(USE_NATIVE_BACKEND)
+    , BoardShape boardShape
+#endif
   );
   //A ComputeContext should NOT be freed until all ComputeHandles created using it have also been freed.
   void freeComputeContext(ComputeContext* computeContext);

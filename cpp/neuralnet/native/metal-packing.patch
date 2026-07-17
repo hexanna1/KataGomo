@@ -1,0 +1,323 @@
+--- metalbackend.cpp
++++ metalbackend.cpp
+@@ -538,6 +538,7 @@
+   ComputeContext* context = new ComputeContext(nnXLen, nnYLen, useFP16Mode);
+   context->aneOnly = aneOnly;
+   context->metalContext.setPackY(cfg.contains("packY") && cfg.getBool("packY"));
++  context->metalContext.setPackYavalath(cfg.contains("packYavalath") && cfg.getBool("packYavalath"));
+   return context;
+ }
+ 
+--- metalbackend.swift
++++ metalbackend.swift
+@@ -25,6 +25,7 @@
+     public let nnYLen: Int32
+     public let useFP16: Bool
+     public var packY = false
++    public var packYavalath = false
+ 
+     init(nnXLen: Int32, nnYLen: Int32, useFP16: Bool) {
+         self.nnXLen = nnXLen
+@@ -431,6 +432,7 @@
+     let policyHead: PolicyHead
+     let valueHead: ValueHead
+     let targetTensors: [MPSGraphTensor]
++    let spatialPolicy: MPSGraphTensor
+     // One bucket of feeds per handle; apply waits for completion before reuse.
+     private var cachedInputBatchSize = 0
+     private var cachedInputArrays: (spatial: MPSNDArray, global: MPSNDArray,
+@@ -450,7 +452,8 @@
+         nnYLen: Int32,
+         optimizeIdentityMask: Bool = false,
+         useFP16: Bool,
+-        packY: Bool
++        packY: Bool,
++        packYavalath: Bool
+     ) {
+         guard let device = MTLCreateSystemDefaultDevice() else {
+             printError("Metal backend: Failed to create Metal device")
+@@ -527,7 +530,6 @@
+         }
+ 
+         let useFP16Convs = useFP16
+-
+         trunk = Trunk(
+             graph: graph,
+             descriptor: modelDesc.trunk,
+@@ -542,36 +544,46 @@
+             optimizeIdentityMask: optimizeIdentityMask,
+             useFP16: useFP16,
+             packY: packY,
+-            useFP16Convs: useFP16Convs)
++            useFP16Convs: useFP16Convs,
++            keepPacked: !optimizeIdentityMask &&
++                modelDesc.policyHead.p1Conv.isPointwise &&
++                modelDesc.policyHead.g1Conv.isPointwise &&
++                modelDesc.policyHead.p2Conv.isPointwise &&
++                modelDesc.valueHead.v1Conv.isPointwise,
++            packedSequence: packYavalath ? IndexedBoardSequence.yavalath(width: Int(nnXLen)) : nil)
++        let headWidth = trunk.sequence.map { $0.points.count as NSNumber } ?? nnXLenNS
++        let headHeight: NSNumber = trunk.sequence == nil ? nnYLenNS : 1
+ 
+         policyHead = PolicyHead(
+             graph: graph,
+             descriptor: modelDesc.policyHead,
+             sourceTensor: trunk.resultTensor,
+-            maskTensor: mask.tensor,
++            maskTensor: trunk.resultMask,
+             maskSumTensor: maskSum.tensor,
+             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01.tensor,
+-            nnXLen: nnXLenNS,
+-            nnYLen: nnYLenNS,
++            nnXLen: headWidth,
++            nnYLen: headHeight,
+             optimizeIdentityMask: optimizeIdentityMask,
+-            useFP16Convs: useFP16Convs)
++            useFP16Convs: useFP16Convs,
++            includePaddingInMax: trunk.sequence != nil && headWidth.intValue < Int(nnXLen) * Int(nnYLen))
+ 
+         valueHead = ValueHead(
+             graph: graph,
+             descriptor: modelDesc.valueHead,
+             sourceTensor: trunk.resultTensor,
+-            maskTensor: mask.tensor,
++            maskTensor: trunk.resultMask,
+             maskSumTensor: maskSum.tensor,
+             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01.tensor,
+             maskSumSqrtS14M01SquareS01Tensor: maskSumSqrtS14M01SquareS01.tensor,
+-            nnXLen: nnXLenNS,
+-            nnYLen: nnYLenNS,
++            nnXLen: headWidth,
++            nnYLen: headHeight,
+             optimizeIdentityMask: optimizeIdentityMask,
+             useFP16Convs: useFP16Convs)
+ 
+         // The tensor bridge exports policy and scalar values; ownership is unused.
++        spatialPolicy = trunk.sequence?.restore(graph, policyHead.policyTensor) ?? policyHead.policyTensor
+         targetTensors = [
+-            policyHead.policyTensor,
++            spatialPolicy,
+             policyHead.policyPassTensor,
+             valueHead.valueTensor,
+             valueHead.scoreValueTensor,
+@@ -693,7 +705,7 @@
+             }
+             result.mpsndarray().readBytes(dest)
+         }
+-        readOrDie(policyHead.policyTensor, policy, "policy")
++        readOrDie(spatialPolicy, policy, "policy")
+         readOrDie(policyHead.policyPassTensor, policyPass, "policyPass")
+         readOrDie(valueHead.valueTensor, value, "value")
+         readOrDie(valueHead.scoreValueTensor, scoreValue, "scoreValue")
+@@ -714,7 +726,8 @@
+         nnYLen: context.nnYLen,
+         optimizeIdentityMask: requireExactNNLen,
+         useFP16: context.useFP16,
+-        packY: context.packY
++        packY: context.packY,
++        packYavalath: context.packYavalath
+     ) else {
+         printError("Metal backend \(serverThreadIdx): Failed to create MPSGraph handle")
+         return nil
+--- metallayers.swift
++++ metallayers.swift
+@@ -370,6 +370,7 @@
+ public struct SWConvLayerDesc {
+     let convYSize: NSNumber
+     let convXSize: NSNumber
++    var isPointwise: Bool { convXSize.intValue == 1 && convYSize.intValue == 1 }
+     let inChannels: NSNumber
+     let outChannels: NSNumber
+     let dilationY: Int
+@@ -806,7 +807,8 @@
+         maskTensor: MPSGraphTensor,
+         maskSumTensor: MPSGraphTensor,
+         maskSumSqrtS14M01Tensor: MPSGraphTensor,
+-        optimizeIdentityMask: Bool = false
++        optimizeIdentityMask: Bool = false,
++        includePaddingInMax: Bool = false
+     ) {
+         let hwAxes = InputShape.getHWAxes()
+         let channelAxis = InputShape.getChannelAxis()
+@@ -836,10 +838,10 @@
+             let maskM1Tensor = graph.subtraction(maskTensor, oneTensor, name: nil)
+             let addition = graph.addition(sourceTensor, maskM1Tensor, name: nil)
+ 
+-            maxTensor = graph.reductionMaximum(
+-                with: addition,
+-                axes: hwAxes,
+-                name: nil)
++            let maximum = graph.reductionMaximum(with: addition, axes: hwAxes, name: nil)
++            maxTensor = includePaddingInMax
++                ? graph.maximum(maximum, graph.constant(-1.0, dataType: sourceTensor.dataType), name: nil)
++                : maximum
+         }
+ 
+         resultTensor = graph.concatTensors(
+@@ -1764,6 +1766,8 @@
+ /// A structure that represents a block stack
+ struct BlockStack {
+     let resultTensor: MPSGraphTensor
++    let resultMask: MPSGraphTensor
++    let sequence: (any PackedBoardSequence)?
+ 
+     static func canPack(_ block: BlockDescriptor) -> Bool {
+         if block is SWTransformerAttentionBlockDesc || block is SWTransformerFFNBlockDesc { return true }
+@@ -1907,17 +1911,21 @@
+         useFP16: Bool,
+         packY: Bool,
+         spatialIndices: [Int]? = nil, spatialWidth: Int? = nil,
+-        useFP16Convs: Bool = false
++        useFP16Convs: Bool = false,
++        keepPacked: Bool = false,
++        packedSequence: IndexedBoardSequence? = nil
+     ) {
+         let graphGeometries = blockDescriptors.compactMap(BlockStack.graphGeometry).first
+-        let packed = spatialIndices == nil && (graphGeometries != nil || packY)
++        let packed = spatialIndices == nil && (graphGeometries != nil || packY || packedSequence != nil)
+             && nnXLen.intValue == nnYLen.intValue && !blockDescriptors.isEmpty
+             && blockDescriptors.allSatisfy(BlockStack.canPack)
+         let sequence: (any PackedBoardSequence)?
+         if packed, let geometries = graphGeometries {
+             sequence = BentYSequence.make(graph: graph, width: nnXLen.intValue, geometries: geometries, mask: maskTensor)
++        } else if packed {
++            sequence = packedSequence ?? IndexedBoardSequence.triangle(width: nnXLen.intValue)
+         } else {
+-            sequence = packed ? YTriangleSequence(width: nnXLen.intValue) : nil
++            sequence = nil
+         }
+         let computeInput = sequence?.gather(graph, sourceTensor) ?? sourceTensor
+         let computeMask = sequence?.gather(graph, maskTensor) ?? maskTensor
+@@ -1928,7 +1936,9 @@
+             blockDescriptors, 0, computeWidth, computeHeight, optimizeIdentityMask,
+             useFP16, packY && !packed, sequence?.points ?? spatialIndices, sequence?.width ?? spatialWidth,
+             useFP16Convs)
+-        resultTensor = sequence?.restore(graph, output) ?? output
++        self.sequence = keepPacked ? sequence : nil
++        resultMask = keepPacked ? computeMask : maskTensor
++        resultTensor = keepPacked ? output : sequence?.restore(graph, output) ?? output
+     }
+ }
+ 
+@@ -2213,19 +2223,27 @@
+         trunkTipActivation: trunkTipActivation)
+ }
+ 
+-// Triangle tokens retain their square-board indices for RoPE.
+-struct YTriangleSequence {
++// Packed tokens retain their square-board indices for RoPE.
++struct IndexedBoardSequence: PackedBoardSequence {
+     let width: Int
+     let points: [Int]
+ 
+-    init(width: Int) {
+-        self.width = width
+-        points = (0..<width).flatMap { y in (0..<(width - y)).map { x in y * width + x } }
+-    }
+-
+-    init(width: Int, points: [Int]) {
+-        self.width = width
+-        self.points = points
++    static func triangle(width: Int) -> IndexedBoardSequence {
++        let points = (0..<width).flatMap { y in (0..<(width - y)).map { x in y * width + x } }
++        return IndexedBoardSequence(width: width, points: points)
++    }
++
++    static func yavalath(width: Int) -> IndexedBoardSequence {
++        // Smaller boards sit at the upper left. Keep their union and apply each row's mask.
++        let points = (0..<(width * width)).filter { point in
++            let x = point % width
++            let y = point / width
++            return stride(from: 1, through: width, by: 2).contains { size in
++                let radius = (size - 1) / 2
++                return x < size && y < size && x + y >= radius && x + y <= 3 * radius
++            }
++        }
++        return IndexedBoardSequence(width: width, points: points)
+     }
+ 
+     func indices(_ graph: MPSGraph, _ values: [Int]) -> MPSGraphTensor {
+@@ -2257,6 +2275,8 @@
+ /// A structure representing a ResNet trunk for a neural network
+ struct Trunk {
+     let resultTensor: MPSGraphTensor
++    let resultMask: MPSGraphTensor
++    let sequence: (any PackedBoardSequence)?
+ 
+     static func getBlockSourceTensor(
+         graph: MPSGraph,
+@@ -2307,7 +2327,9 @@
+         optimizeIdentityMask: Bool = false,
+         useFP16: Bool,
+         packY: Bool,
+-        useFP16Convs: Bool = false
++        useFP16Convs: Bool = false,
++        keepPacked: Bool = false,
++        packedSequence: IndexedBoardSequence? = nil
+     ) {
+         let initialConv = ConvLayer(
+             graph: graph,
+@@ -2351,14 +2373,20 @@
+             optimizeIdentityMask: optimizeIdentityMask,
+             useFP16: useFP16,
+             packY: packY,
+-            useFP16Convs: useFP16Convs)
++            useFP16Convs: useFP16Convs,
++            keepPacked: keepPacked,
++            packedSequence: packedSequence)
++        sequence = blocks.sequence
++        resultMask = blocks.resultMask
++        let outputWidth = sequence.map { $0.points.count as NSNumber } ?? nnXLen
++        let outputHeight: NSNumber = sequence == nil ? nnYLen : 1
+ 
+         // RMSNorm trunk tip uses a fused activation; standard uses BatchNorm followed by a separate activation.
+         if descriptor.trunkNormKind == TRUNK_NORM_KIND_RMSNORM {
+             let trunkTipRMSNorm = TrunkRMSNormLayer(
+                 graph: graph,
+                 sourceTensor: blocks.resultTensor,
+-                maskTensor: maskTensor,
++                maskTensor: resultMask,
+                 descriptor: descriptor.trunkTipRMSNorm,
+                 activationKind: descriptor.trunkTipActivation)
+ 
+@@ -2367,10 +2395,10 @@
+             let trunkTipBN = BatchNormLayer(
+                 graph: graph,
+                 sourceTensor: blocks.resultTensor,
+-                maskTensor: maskTensor,
++                maskTensor: resultMask,
+                 descriptor: descriptor.trunkTipBN,
+-                nnXLen: nnXLen,
+-                nnYLen: nnYLen,
++                nnXLen: outputWidth,
++                nnYLen: outputHeight,
+                 optimizeIdentityMask: optimizeIdentityMask)
+ 
+             let trunkTipActivation = ActivationLayer(
+@@ -2506,7 +2534,8 @@
+         nnXLen: NSNumber,
+         nnYLen: NSNumber,
+         optimizeIdentityMask: Bool = false,
+-        useFP16Convs: Bool = false
++        useFP16Convs: Bool = false,
++        includePaddingInMax: Bool = false
+     ) {
+         let p1Conv = ConvLayer(
+             graph: graph,
+@@ -2538,13 +2567,15 @@
+             sourceTensor: g1BN.resultTensor,
+             activationKind: descriptor.g1Activation)
+ 
++        // The dense path includes padding cells with activated zero minus one.
+         let g1Concat = GlobalPoolingLayer(
+             graph: graph,
+             sourceTensor: g1Activation.resultTensor,
+             maskTensor: maskTensor,
+             maskSumTensor: maskSumTensor,
+             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01Tensor,
+-            optimizeIdentityMask: optimizeIdentityMask)
++            optimizeIdentityMask: optimizeIdentityMask,
++            includePaddingInMax: includePaddingInMax)
+ 
+         assert(g1Concat.resultTensor.shape?[1] == descriptor.gpoolToBiasMul.inChannels)
+ 

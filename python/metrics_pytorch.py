@@ -130,7 +130,16 @@ class Metrics:
         return 0.25 * global_weight * weight * loss
 
 
-    def loss_seki_samplewise(self, pred_logits, target, target_ownership, weight, mask, mask_sum_hw, global_weight, is_training, skip_moving_update):
+    def update_seki_weight_scale(self, is_training):
+        if not is_training:
+            return 7.0
+        self.moving_unowned_proportion_sum *= 0.998
+        self.moving_unowned_proportion_weight *= 0.998
+        self.moving_unowned_proportion_weight += 1.0
+        moving_unowned_proportion = self.moving_unowned_proportion_sum / self.moving_unowned_proportion_weight
+        return 8.0 * 0.005 / (0.005 + moving_unowned_proportion)
+
+    def loss_seki_samplewise(self, pred_logits, target, target_ownership, weight, mask, mask_sum_hw, global_weight, seki_weight_scale):
         assert self.num_seki_logits == 4
         assert pred_logits.shape == (self.n, self.num_seki_logits, self.pos_len, self.pos_len)
         assert target.shape == (self.n, self.pos_len, self.pos_len)
@@ -140,19 +149,6 @@ class Metrics:
 
         owned_target = torch.square(target_ownership)
         unowned_target = 1.0 - owned_target
-        unowned_proportion = torch.sum(unowned_target * mask, dim=(1, 2)) / (1.0 + mask_sum_hw)
-        unowned_proportion = torch.mean(unowned_proportion * weight)
-        if is_training:
-            if not skip_moving_update:
-                self.moving_unowned_proportion_sum *= 0.998
-                self.moving_unowned_proportion_weight *= 0.998
-                self.moving_unowned_proportion_sum += unowned_proportion.item()
-                self.moving_unowned_proportion_weight += 1.0
-            moving_unowned_proportion = self.moving_unowned_proportion_sum / self.moving_unowned_proportion_weight
-            seki_weight_scale = 8.0 * 0.005 / (0.005 + moving_unowned_proportion)
-        else:
-            seki_weight_scale = 7.0
-
         # Loss for predicting the exact sign of seki points
         sign_pred = pred_logits[:, 0:3, :, :]
         sign_target = torch.stack(
@@ -275,7 +271,7 @@ class Metrics:
         modelnorm_output = torch.zeros([],device=device,dtype=dtype)
         modelnorm_noreg = torch.zeros([],device=device,dtype=dtype)
         modelnorm_output_noreg = torch.zeros([],device=device,dtype=dtype)
-        for tensor in reg_dict["normal"]:
+        for tensor in reg_dict["normal"] + reg_dict.get("normal_attn", []):
             modelnorm_normal += torch.sum(tensor * tensor)
         for tensor in reg_dict["normal_gamma"]:
             modelnorm_normal_gamma += torch.sum(tensor * tensor)
@@ -369,7 +365,11 @@ class Metrics:
         td_value_loss_scales,
         main_loss_scale,
         intermediate_loss_scale,
+        compute_model_norms=True,
+        seki_weight_scale=None,
     ):
+        if seki_weight_scale is None:
+            seki_weight_scale = self.update_seki_weight_scale(is_training)
         results = self.metrics_dict_batchwise_single_heads_output(
             raw_model,
             model_output_postprocessed_byheads[0],
@@ -378,7 +378,9 @@ class Metrics:
             soft_policy_weight_scale=soft_policy_weight_scale,
             value_loss_scale=value_loss_scale,
             td_value_loss_scales=td_value_loss_scales,
-            is_intermediate=False
+            is_intermediate=False,
+            compute_model_norms=compute_model_norms,
+            seki_weight_scale=seki_weight_scale,
         )
         if main_loss_scale is not None:
             results["loss_sum"] = main_loss_scale * results["loss_sum"]
@@ -400,7 +402,8 @@ class Metrics:
                     soft_policy_weight_scale=soft_policy_weight_scale,
                     value_loss_scale=value_loss_scale,
                     td_value_loss_scales=td_value_loss_scales,
-                    is_intermediate=True
+                    is_intermediate=True,
+                    seki_weight_scale=seki_weight_scale,
                 )
                 for key,value in iresults.items():
                     if key != "loss_sum":
@@ -420,6 +423,8 @@ class Metrics:
         value_loss_scale,
         td_value_loss_scales,
         is_intermediate,
+        seki_weight_scale,
+        compute_model_norms=True,
     ):
         (
             policy_logits,
@@ -650,8 +655,7 @@ class Metrics:
             mask,
             mask_sum_hw,
             global_weight,
-            is_training,
-            skip_moving_update=is_intermediate,
+            seki_weight_scale,
         )
         loss_seki = loss_seki.sum()
         seki_weight_scale = seki_weight_scale.sum() if not isinstance(seki_weight_scale,float) else seki_weight_scale
@@ -705,31 +709,32 @@ class Metrics:
             global_weight,
         ).sum()
 
-        loss_sum = (
-            loss_policy_player * policy_opt_loss_scale
-            + loss_policy_opponent
-            + loss_policy_player_soft * soft_policy_weight_scale
-            + loss_policy_opponent_soft * soft_policy_weight_scale
-            + loss_longoptimistic_policy * long_policy_opt_loss_scale
-            + loss_shortoptimistic_policy * short_policy_opt_loss_scale
-            + loss_value * value_loss_scale
-            + loss_td_value1 * td_value_loss_scales[0]
-            + loss_td_value2 * td_value_loss_scales[1]
-            + loss_td_value3 * td_value_loss_scales[2]
-            + loss_td_score
-            + loss_ownership
-            + loss_scoring
-            + loss_futurepos
-            + loss_seki
-            + loss_scoremean
-            + loss_scorebelief_cdf
-            + loss_scorebelief_pdf
-            + loss_scorestdev
-            + loss_lead
-            + loss_variance_time
-            + loss_shortterm_value_error
-            + loss_shortterm_score_error
-        )
+        # Per-head reductions bound the number of inputs to compiled Metal kernels.
+        loss_sum = torch.stack((
+            loss_policy_player * policy_opt_loss_scale,
+            loss_policy_opponent,
+            loss_policy_player_soft * soft_policy_weight_scale,
+            loss_policy_opponent_soft * soft_policy_weight_scale,
+            loss_longoptimistic_policy * long_policy_opt_loss_scale,
+            loss_shortoptimistic_policy * short_policy_opt_loss_scale,
+            loss_value * value_loss_scale,
+            loss_td_value1 * td_value_loss_scales[0],
+            loss_td_value2 * td_value_loss_scales[1],
+            loss_td_value3 * td_value_loss_scales[2],
+            loss_td_score,
+            loss_ownership,
+            loss_scoring,
+            loss_futurepos,
+            loss_seki,
+            loss_scoremean,
+            loss_scorebelief_cdf,
+            loss_scorebelief_pdf,
+            loss_scorestdev,
+            loss_lead,
+            loss_variance_time,
+            loss_shortterm_value_error,
+            loss_shortterm_score_error,
+        )).sum()
 
         policy_acc1 = self.accuracy1(
             policy_logits[:, 0, :],
@@ -786,20 +791,18 @@ class Metrics:
                 global_weight,
             )
 
-            (modelnorm_normal, modelnorm_normal_gamma, modelnorm_output, modelnorm_noreg, modelnorm_output_noreg) = self.get_model_norms(raw_model)
-
             extra_results = {
                 "wsum": weight * self.world_size,
                 "nsamp": nsamples * self.world_size,
                 "ptentr_sum": policy_target_entropy,
                 "ptsoftentr_sum": soft_policy_target_entropy,
                 "sekiweightscale_sum": seki_weight_scale * weight,
-                "norm_normal_batch": modelnorm_normal,
-                "norm_normal_gamma_batch": modelnorm_normal_gamma,
-                "norm_output_batch": modelnorm_output,
-                "norm_noreg_batch": modelnorm_noreg,
-                "norm_output_noreg_batch": modelnorm_output_noreg,
             }
+            if compute_model_norms:
+                with torch.no_grad():
+                    norms = self.get_model_norms(raw_model)
+                for name, value in zip(("normal", "normal_gamma", "output", "noreg", "output_noreg"), norms):
+                    extra_results[f"norm_{name}_batch"] = value
             for key,value in extra_results.items():
                 results[key] = value
             return results

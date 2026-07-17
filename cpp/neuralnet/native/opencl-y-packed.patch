@@ -1,0 +1,276 @@
+--- openclbackend.cpp
++++ openclbackend.cpp
+@@ -395,6 +395,7 @@
+ //---------------------------------------------------------------------------------------------------------
+ 
+ struct ComputeContext {
++  bool packY = false;
+   const int nnXLen;
+   const int nnYLen;
+   const enabled_t usingFP16Mode;
+@@ -541,7 +542,9 @@
+       full
+     );
+   };
+-  return new ComputeContext(gpuIdxs,logger,nnXLen,nnYLen,useFP16Mode,getParamsForDeviceName);
++  auto* context = new ComputeContext(gpuIdxs,logger,nnXLen,nnYLen,useFP16Mode,getParamsForDeviceName);
++  context->packY = cfg.contains("packY") && cfg.getBool("packY");
++  return context;
+ }
+ 
+ void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
+@@ -886,8 +889,8 @@
+
+ // Print spatial NCHW tensor with padded spatial dimension.
+ // If maskBuf is provided, reads it from device for stats. Otherwise builds mask from valid region.
+-static void debugPrint3D(const string& name, ComputeHandleInternal* handle, cl_mem deviceBuf, int batchSize, int cSize, cl_mem maskBuf = NULL) {
+-  int paddedNNXYLen = handle->paddedNNXYLen;
++static void debugPrint3D(const string& name, ComputeHandleInternal* handle, cl_mem deviceBuf, int batchSize, int cSize, cl_mem maskBuf = NULL, int spatialLen = 0) {
++  const int paddedNNXYLen = spatialLen > 0 ? spatialLen : handle->paddedNNXYLen;
+   bool useFP16 = handle->usingFP16Storage;
+   vector<float> values;
+   blockingReadBuffer(handle->commandQueue, deviceBuf, batchSize * cSize * paddedNNXYLen, values, useFP16);
+@@ -931,9 +934,13 @@
+   ScratchBuffers& operator=(const ScratchBuffers&) = delete;
+
+   ScratchBuffers(ComputeHandleInternal* handle_, int maxBatchSize)
+-    : batchXYFloatBytes((size_t)maxBatchSize * handle_->paddedNNXYLen * sizeof(float)),
++    : ScratchBuffers(handle_, maxBatchSize, handle_->paddedNNXYLen)
++  {}
++
++  ScratchBuffers(ComputeHandleInternal* handle_, int maxBatchSize, int spatialLen)
++    : batchXYFloatBytes((size_t)maxBatchSize * spatialLen * sizeof(float)),
+       batchFloatBytes((size_t)maxBatchSize * sizeof(float)),
+-      batchXYBytes((size_t)maxBatchSize * handle_->paddedNNXYLen * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
++      batchXYBytes((size_t)maxBatchSize * spatialLen * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
+       batchBytes((size_t)maxBatchSize * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
+       handle(handle_)
+   {
+@@ -1909,6 +1916,22 @@
+   const int nnXLen;
+   const int nnYLen;
+   vector<pair<int,unique_ptr_void>> blocks;
++  int fullLen = 0, packedLen = 0;
++  mutable std::unique_ptr<ScratchBuffers> packedBuffers;
++  mutable int packedBatchCapacity = 0;
++  cl_kernel remapKernel = nullptr;
++  cl_mem gatherMap = nullptr, scatterMap = nullptr;
++  void remap(ComputeHandleInternal* handle, cl_mem input, cl_mem output, cl_mem mapping,
++             int fromLen, int toLen, int planes) const {
++    clSetKernelArg(remapKernel,0,sizeof(cl_mem),&input);
++    clSetKernelArg(remapKernel,1,sizeof(cl_mem),&output);
++    clSetKernelArg(remapKernel,2,sizeof(cl_mem),&mapping);
++    clSetKernelArg(remapKernel,3,sizeof(int),&fromLen);
++    clSetKernelArg(remapKernel,4,sizeof(int),&toLen);
++    size_t n = (size_t)toLen * planes;
++    cl_int err = clEnqueueNDRangeKernel(handle->commandQueue,remapKernel,1,nullptr,&n,nullptr,0,nullptr,nullptr);
++    CHECK_ERR(err);
++  }
+ 
+   BlockStack() = delete;
+   BlockStack(const BlockStack&) = delete;
+@@ -2478,7 +2501,8 @@
+     ComputeHandleInternal* handle,
+     const TransformerAttentionDesc* desc,
+     int nnX,
+-    int nnY
++    int nnY,
++    const vector<int>& packedPoints
+   ) :
+     name(desc->name),
+     numHeads(desc->numHeads),
+@@ -2507,7 +2531,27 @@
+ 
+       vector<float> cosTableData;
+       vector<float> sinTableData;
+-      desc->computeRopeCosSin(nnXLen, nnYLen, paddedNNXYLen, cosTableData, sinTableData);
++      if(packedPoints.empty()) {
++        desc->computeRopeCosSin(nnXLen, nnYLen, paddedNNXYLen, cosTableData, sinTableData);
++      }
++      else {
++        // RoPE uses original board coordinates, independent of tensor-core padding.
++        vector<float> fullCos, fullSin;
++        const int fullLen = nnXLen * nnYLen;
++        desc->computeRopeCosSin(nnXLen, nnYLen, fullLen, fullCos, fullSin);
++        const size_t groups = fullCos.size() / fullLen;
++        cosTableData.resize(groups * paddedNNXYLen);
++        sinTableData.resize(groups * paddedNNXYLen);
++        for(size_t g = 0; g < groups; g++) {
++          for(size_t i = 0; i < packedPoints.size(); i++) {
++            const int xy = packedPoints[i];
++            if(xy >= 0) {
++              cosTableData[g * paddedNNXYLen + i] = fullCos[g * fullLen + xy];
++              sinTableData[g * paddedNNXYLen + i] = fullSin[g * fullLen + xy];
++            }
++          }
++        }
++      }
+ 
+       bool useFP16 = false;
+       ropeCosTable = createReadOnlyBuffer(handle, cosTableData, useFP16);
+@@ -2543,7 +2587,7 @@
+     preLN.apply(handle, batchSize, trunk, trunkScratch, mask);
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL Attn RMSNorm out", handle, trunkScratch, batchSize, inChannels, mask);
++    debugPrint3D("OPENCL Attn RMSNorm out", handle, trunkScratch, batchSize, inChannels, mask, paddedNNXYLen);
+ #endif
+
+     // Step 2: Q/K/V projections using tuned xgemm (same as 1x1 conv)
+@@ -2556,7 +2600,7 @@
+     vProj.apply(handle, batchSize, trunkScratch, vBuf.buf, mask, convWorkspace);
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL Attn Q", handle, qBuf.buf, batchSize, qTotalDim, mask);
++    debugPrint3D("OPENCL Attn Q", handle, qBuf.buf, batchSize, qTotalDim, mask, paddedNNXYLen);
+ #endif
+
+     // Step 3: Apply RoPE to Q and K
+@@ -2672,14 +2716,14 @@
+     outProj.apply(handle, batchSize, attnOut.buf, trunkScratch, mask, convWorkspace);
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL Attn outProj", handle, trunkScratch, batchSize, inChannels, mask);
++    debugPrint3D("OPENCL Attn outProj", handle, trunkScratch, batchSize, inChannels, mask, paddedNNXYLen);
+ #endif
+
+     // Step 6: Add residual: trunk += trunkScratch
+     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, inChannels, paddedNNXYLen, "OpenCL addPointWise"));
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL Attn residual", handle, trunk, batchSize, inChannels, mask);
++    debugPrint3D("OPENCL Attn residual", handle, trunk, batchSize, inChannels, mask, paddedNNXYLen);
+ #endif
+   }
+
+@@ -2750,7 +2794,7 @@
+     preLN.apply(handle, batchSize, trunk, trunkScratch, mask);
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL FFN RMSNorm out", handle, trunkScratch, batchSize, numChannels, mask);
++    debugPrint3D("OPENCL FFN RMSNorm out", handle, trunkScratch, batchSize, numChannels, mask, paddedNNXYLen);
+ #endif
+
+     // Step 2: linear1 projection -> ffn buffer
+@@ -2775,7 +2819,7 @@
+     MAYBE_FREE_EVENT;
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL FFN SwiGLU", handle, ffnBuf.buf, batchSize, ffnChannels, mask);
++    debugPrint3D("OPENCL FFN SwiGLU", handle, ffnBuf.buf, batchSize, ffnChannels, mask, paddedNNXYLen);
+ #endif
+
+     // Step 4: linear2 projection: ffnBuf (N, ffnC, H, W) -> trunkScratch (N, C, H, W)
+@@ -2785,7 +2829,7 @@
+     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, numChannels, paddedNNXYLen, "OpenCL addPointWise"));
+
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL FFN residual", handle, trunk, batchSize, numChannels, mask);
++    debugPrint3D("OPENCL FFN residual", handle, trunk, batchSize, numChannels, mask, paddedNNXYLen);
+ #endif
+   }
+
+@@ -2821,6 +2865,46 @@
+   nnYLen(nnY)
+ {
+   testAssert(descBlocks.size() == numBlocks);
++  fullLen = handle->paddedNNXYLen;
++  vector<int> gather;
++  const bool packY = handle->computeContext->packY && nnXLen == nnYLen &&
++    !descBlocks.empty() && descBlocks[0].first == TRANSFORMER_ATTENTION_BLOCK_KIND &&
++    std::all_of(descBlocks.begin(), descBlocks.end(), [](const auto& block) {
++      return block.first == TRANSFORMER_ATTENTION_BLOCK_KIND || block.first == TRANSFORMER_FFN_BLOCK_KIND;
++    });
++  if(packY) {
++    for(int y = 0; y < nnYLen; y++)
++      for(int x = 0; x < nnXLen - y; x++)
++        gather.push_back(y * nnXLen + x);
++    vector<int> scatter(fullLen, -1);
++    for(size_t i = 0; i < gather.size(); i++)
++      scatter[gather[i]] = static_cast<int>(i);
++    packedLen = handle->tuneParams.getPaddedNNXYLen(static_cast<int>(gather.size()), 1,
++                                                  handle->usingFP16TensorCoresFor1x1);
++    gather.resize(packedLen, -1);
++    cl_int err;
++    gatherMap = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,gather.size()*sizeof(int),gather.data(),&err); CHECK_ERR(err);
++    scatterMap = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,scatter.size()*sizeof(int),scatter.data(),&err); CHECK_ERR(err);
++    // Move storage bits directly, including FP16 subnormals.
++    const char* source = R"CLC(
++      #if PRECISION_STORAGE == 16
++        typedef ushort StorageBits;
++      #else
++        typedef uint StorageBits;
++      #endif
++      __kernel void remap(__global const StorageBits* a, __global StorageBits* b, __global const int* map, int fromLen, int toLen) {
++        int i=get_global_id(0), j=map[i%toLen];
++        b[i] = j < 0 ? 0 : a[(i / toLen) * fromLen + j];
++      }
++    )CLC";
++    cl_program prog=clCreateProgramWithSource(handle->clContext,1,&source,nullptr,&err); CHECK_ERR(err);
++    const char* remapOptions = handle->usingFP16Storage ? OpenCLKernels::fp16StorageDefine.c_str() : "";
++    err=clBuildProgram(prog,1,&handle->deviceId,remapOptions,nullptr,nullptr); CHECK_ERR(err);
++    remapKernel=clCreateKernel(prog,"remap",&err); CHECK_ERR(err);
++    clReleaseProgram(prog);
++    handle->paddedNNXYLen=packedLen;
++  }
++
+   for(int i = 0; i<numBlocks; i++) {
+     if(descBlocks[i].first == ORDINARY_BLOCK_KIND) {
+       ResidualBlockDesc* blockDesc = (ResidualBlockDesc*)descBlocks[i].second.get();
+@@ -2864,7 +2948,7 @@
+     else if(descBlocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
+       TransformerAttentionDesc* blockDesc = (TransformerAttentionDesc*)descBlocks[i].second.get();
+       unique_ptr_void blockPtr = make_unique_void(
+-        new TransformerAttentionBlock(handle, blockDesc, nnXLen, nnYLen)
++        new TransformerAttentionBlock(handle, blockDesc, nnXLen, nnYLen, gather)
+       );
+       blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(blockPtr));
+     }
+@@ -2879,9 +2963,13 @@
+       ASSERT_UNREACHABLE;
+     }
+   }
++  handle->paddedNNXYLen=fullLen;
+ }
+ 
+ BlockStack::~BlockStack() {
++  if(remapKernel) clReleaseKernel(remapKernel);
++  if(gatherMap) clReleaseMemObject(gatherMap);
++  if(scatterMap) clReleaseMemObject(scatterMap);
+ }
+ 
+ ConvWorkspaceEltsNeeded BlockStack::requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
+@@ -2926,9 +3014,24 @@
+   cl_mem convWorkspace,
+   cl_mem convWorkspace2
+ ) const {
++  cl_mem originalTrunk=trunk;
++  std::unique_ptr<SizedBuf<cl_mem>> packed, packedScratch, packedMask;
++  if(packedLen) {
++    if(batchSize > packedBatchCapacity) {
++      packedBuffers = std::make_unique<ScratchBuffers>(handle, batchSize, packedLen);
++      packedBatchCapacity = batchSize;
++    }
++    scratch = packedBuffers.get();
++    packed=std::make_unique<SizedBuf<cl_mem>>(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
++    packedScratch=std::make_unique<SizedBuf<cl_mem>>(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
++    packedMask=std::make_unique<SizedBuf<cl_mem>>(scratch->allocator,scratch->getBufSizeXY(1));
++    remap(handle,trunk,packed->buf,gatherMap,fullLen,packedLen,batchSize*trunkNumChannels);
++    remap(handle,mask,packedMask->buf,gatherMap,fullLen,packedLen,batchSize);
++    trunk=packed->buf; trunkScratch=packedScratch->buf; mask=packedMask->buf;
++  }
+   for(int i = 0; i<blocks.size(); i++) {
+ #ifdef DEBUG_INTERMEDIATE_VALUES
+-    debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask);
++    debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask, packedLen);
+ #endif
+
+     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
+@@ -2985,6 +3088,7 @@
+     }
+ 
+   }
++  if(packedLen) remap(handle,trunk,originalTrunk,scatterMap,packedLen,fullLen,batchSize*trunkNumChannels);
+ }
+ 
+ //--------------------------------------------------------------

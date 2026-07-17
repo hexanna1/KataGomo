@@ -1,0 +1,230 @@
+--- metalbackend.swift
++++ metalbackend.swift
+@@ -433,6 +433,13 @@
+     let valueHead: ValueHead
+     let targetTensors: [MPSGraphTensor]
+     let spatialPolicy: MPSGraphTensor
++    private var metalTrunk: PackedMetalTrunk?
++    private var packedModelDesc: SWModelDesc?
++    private let optimizeIdentityMask: Bool
++    private let useFP16: Bool
++    private let packY: Bool
++    private let packYavalath: Bool
++    private var graphFallback: MPSGraphModelHandle?
+     // One bucket of feeds per handle; apply waits for completion before reuse.
+     private var cachedInputBatchSize = 0
+     private var cachedInputArrays: (spatial: MPSNDArray, global: MPSNDArray,
+@@ -453,7 +460,8 @@
+         optimizeIdentityMask: Bool = false,
+         useFP16: Bool,
+         packY: Bool,
+-        packYavalath: Bool
++        packYavalath: Bool,
++        allowPackedTrunk: Bool = true
+     ) {
+         guard let device = MTLCreateSystemDefaultDevice() else {
+             printError("Metal backend: Failed to create Metal device")
+@@ -466,6 +474,10 @@
+             return nil
+         }
+         self.commandQueue = queue
++        self.optimizeIdentityMask = optimizeIdentityMask
++        self.useFP16 = useFP16
++        self.packY = packY
++        self.packYavalath = packYavalath
+         self.graph = MPSGraph()
+         self.nnXLen = nnXLen
+         self.nnYLen = nnYLen
+@@ -530,6 +542,39 @@
+         }
+ 
+         let useFP16Convs = useFP16
++        let keepPacked = !optimizeIdentityMask &&
++            modelDesc.policyHead.p1Conv.isPointwise && modelDesc.policyHead.g1Conv.isPointwise &&
++            modelDesc.policyHead.p2Conv.isPointwise && modelDesc.valueHead.v1Conv.isPointwise
++        let width = Int(nnXLen)
++        let packedSequence = packYavalath ? IndexedBoardSequence.yavalath(width: width) : nil
++        var metalPacking: (any PackedBoardSequence)?
++        if allowPackedTrunk && useFP16 && keepPacked && nnXLen == nnYLen &&
++            ProcessInfo.processInfo.environment["KATAGOMO_METAL_PACKED_TRUNK"] != "0" {
++            let geometries = modelDesc.trunk.blockDescriptors.compactMap(BlockStack.graphGeometry).first
++            if let geometries {
++                if let size = geometries.keys.filter({ $0 <= width }).max(), let geometry = geometries[size] {
++                    let points = BentYSequence.canvasPoints(geometry, size: size, width: width)
++                    let sequence = IndexedBoardSequence(width: width, points: points)
++                    metalTrunk = PackedMetalTrunk.make(device: device, descriptor: modelDesc.trunk,
++                                                       sequence: sequence, geometries: geometries)
++                    if metalTrunk != nil {
++                        metalPacking = BentYSequence.make(graph: graph, width: width, geometries: geometries, mask: mask.tensor)
++                    }
++                }
++            } else {
++                // Square canvases keep every point and preserve the mask for each row.
++                let sequence = packY ? IndexedBoardSequence.triangle(width: width) :
++                    packedSequence ?? IndexedBoardSequence(width: width, points: Array(0..<(width * width)))
++                metalTrunk = PackedMetalTrunk.make(device: device, descriptor: modelDesc.trunk,
++                                                   sequence: sequence, geometries: nil)
++                if metalTrunk != nil { metalPacking = sequence }
++            }
++        }
++        if metalTrunk != nil {
++            packedModelDesc = modelDesc
++            printError("Metal backend: packed transformer trunk enabled")
++        }
++
+         trunk = Trunk(
+             graph: graph,
+             descriptor: modelDesc.trunk,
+@@ -545,12 +590,9 @@
+             useFP16: useFP16,
+             packY: packY,
+             useFP16Convs: useFP16Convs,
+-            keepPacked: !optimizeIdentityMask &&
+-                modelDesc.policyHead.p1Conv.isPointwise &&
+-                modelDesc.policyHead.g1Conv.isPointwise &&
+-                modelDesc.policyHead.p2Conv.isPointwise &&
+-                modelDesc.valueHead.v1Conv.isPointwise,
+-            packedSequence: packYavalath ? IndexedBoardSequence.yavalath(width: Int(nnXLen)) : nil)
++            keepPacked: keepPacked,
++            packedSequence: packedSequence,
++            metalPacking: metalPacking)
+         let headWidth = trunk.sequence.map { $0.points.count as NSNumber } ?? nnXLenNS
+         let headHeight: NSNumber = trunk.sequence == nil ? nnYLenNS : 1
+ 
+@@ -610,6 +652,23 @@
+       // multi-game run (e.g. tunehuman), so they accumulate unboundedly — ~1 GB leaked per game.
+       // Mirrors the per-inference autoreleasepool in the CoreML apply() above.
+       autoreleasepool {
++        if let metalTrunk, let packedModelDesc, !metalTrunk.prepare(batch: batchSize) {
++            self.metalTrunk = nil
++            self.packedModelDesc = nil
++            cachedInputArrays = nil
++            cachedFeeds.removeAll()
++            printError("Metal backend: packed transformer buffers unavailable, using MPSGraph")
++            graphFallback = MPSGraphModelHandle(modelDesc: packedModelDesc, nnXLen: nnXLen, nnYLen: nnYLen,
++                optimizeIdentityMask: optimizeIdentityMask, useFP16: useFP16, packY: packY, packYavalath: packYavalath,
++                allowPackedTrunk: false)
++        }
++        if trunk.metalBoundary != nil && metalTrunk == nil {
++            guard let graphFallback else { fatalError("Metal backend: failed to create MPSGraph fallback") }
++            graphFallback.apply(input: inputPointer, inputGlobal: inputGlobalPointer, inputMeta: inputMetaPointer,
++                policy: policy, policyPass: policyPass, value: value, scoreValue: scoreValue,
++                ownership: ownership, batchSize: batchSize)
++            return
++        }
+         let channelAxis = InputShape.getChannelAxis()
+         let numInputChannelsNS = input.shape[channelAxis]
+         let numInputGlobalChannelsNS = inputGlobal.shape[channelAxis]
+@@ -682,9 +741,16 @@
+         arrays.meta.writeBytes(inputMetaPointer)
+         arrays.mask.writeBytes(inputPointer, strideBytes: &maskStrideArray)
+ 
++        let feeds: [MPSGraphTensor: MPSGraphTensorData]
++        if let metalTrunk, let boundary = trunk.metalBoundary {
++            feeds = metalTrunk.encode(graph: graph, to: commandBuffer, feeds: cachedFeeds, boundary: boundary,
++                execution: executionDescriptor, spatial: inputPointer, global: inputGlobalPointer)
++        } else {
++            feeds = cachedFeeds
++        }
+         let fetch = graph.encode(
+             to: commandBuffer,
+-            feeds: cachedFeeds,
++            feeds: feeds,
+             targetTensors: targetTensors,
+             targetOperations: nil,
+             executionDescriptor: executionDescriptor)
+--- metallayers.swift
++++ metallayers.swift
+@@ -2275,6 +2275,7 @@
+ /// A structure representing a ResNet trunk for a neural network
+ struct Trunk {
+     let resultTensor: MPSGraphTensor
++    let metalBoundary: PackedMetalTrunk.Boundary?
+     let resultMask: MPSGraphTensor
+     let sequence: (any PackedBoardSequence)?
+ 
+@@ -2329,7 +2330,8 @@
+         packY: Bool,
+         useFP16Convs: Bool = false,
+         keepPacked: Bool = false,
+-        packedSequence: IndexedBoardSequence? = nil
++        packedSequence: IndexedBoardSequence? = nil,
++        metalPacking: (any PackedBoardSequence)? = nil
+     ) {
+         let initialConv = ConvLayer(
+             graph: graph,
+@@ -2361,23 +2363,39 @@
+             nnYLen: nnYLen,
+             numChannels: descriptor.initialMatMul.outChannels)
+ 
+-        let blocks = BlockStack(
+-            graph: graph,
+-            sourceTensor: blockSourceTensor,
+-            maskTensor: maskTensor,
+-            maskSumTensor: maskSumTensor,
+-            maskSumSqrtS14M01Tensor: maskSumSqrtS14M01Tensor,
+-            blockDescriptors: descriptor.blockDescriptors,
+-            nnXLen: nnXLen,
+-            nnYLen: nnYLen,
+-            optimizeIdentityMask: optimizeIdentityMask,
+-            useFP16: useFP16,
+-            packY: packY,
+-            useFP16Convs: useFP16Convs,
+-            keepPacked: keepPacked,
+-            packedSequence: packedSequence)
+-        sequence = blocks.sequence
+-        resultMask = blocks.resultMask
++        let blockResult: MPSGraphTensor
++        if let packing = metalPacking {
++            let start = packing.gather(graph, blockSourceTensor)
++            let points = packing.points.count as NSNumber
++            let tail = graph.placeholder(shape: [-1, points, descriptor.initialMatMul.outChannels],
++                                         dataType: .float32, name: nil)
++            resultMask = packing.gather(graph, maskTensor)
++            sequence = packing
++            metalBoundary = PackedMetalTrunk.Boundary(start: start, mask: resultMask, tail: tail)
++            let channelFirst = graph.transpose(tail, permutation: [0, 2, 1], name: nil)
++            blockResult = graph.reshape(channelFirst,
++                shape: [-1, descriptor.initialMatMul.outChannels, 1, points], name: nil)
++        } else {
++            let blocks = BlockStack(
++                graph: graph,
++                sourceTensor: blockSourceTensor,
++                maskTensor: maskTensor,
++                maskSumTensor: maskSumTensor,
++                maskSumSqrtS14M01Tensor: maskSumSqrtS14M01Tensor,
++                blockDescriptors: descriptor.blockDescriptors,
++                nnXLen: nnXLen,
++                nnYLen: nnYLen,
++                optimizeIdentityMask: optimizeIdentityMask,
++                useFP16: useFP16,
++                packY: packY,
++                useFP16Convs: useFP16Convs,
++                keepPacked: keepPacked,
++                packedSequence: packedSequence)
++            sequence = blocks.sequence
++            resultMask = blocks.resultMask
++            blockResult = blocks.resultTensor
++            metalBoundary = nil
++        }
+         let outputWidth = sequence.map { $0.points.count as NSNumber } ?? nnXLen
+         let outputHeight: NSNumber = sequence == nil ? nnYLen : 1
+ 
+@@ -2385,7 +2403,7 @@
+         if descriptor.trunkNormKind == TRUNK_NORM_KIND_RMSNORM {
+             let trunkTipRMSNorm = TrunkRMSNormLayer(
+                 graph: graph,
+-                sourceTensor: blocks.resultTensor,
++                sourceTensor: blockResult,
+                 maskTensor: resultMask,
+                 descriptor: descriptor.trunkTipRMSNorm,
+                 activationKind: descriptor.trunkTipActivation)
+@@ -2394,7 +2412,7 @@
+         } else {
+             let trunkTipBN = BatchNormLayer(
+                 graph: graph,
+-                sourceTensor: blocks.resultTensor,
++                sourceTensor: blockResult,
+                 maskTensor: resultMask,
+                 descriptor: descriptor.trunkTipBN,
+                 nnXLen: outputWidth,

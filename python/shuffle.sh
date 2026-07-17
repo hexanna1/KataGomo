@@ -1,4 +1,5 @@
 #!/bin/bash -eu
+set -eu
 set -o pipefail
 {
 #Shuffles and copies selfplay training from selfplay/ to shuffleddata/current/
@@ -22,72 +23,52 @@ NTHREADS="$1"
 shift
 BATCHSIZE="$1"
 shift
+PYTHON="${PYTHON:-python3}"
+if [[ -f "$BASEDIR/selfplay_row_offset.txt" ]]; then
+    set -- -add-to-data-rows "$(cat "$BASEDIR/selfplay_row_offset.txt")" "$@"
+fi
 
 #------------------------------------------------------------------------------
 
 OUTDIR=$(date "+%Y%m%d-%H%M%S")
 OUTDIRTRAIN=$OUTDIR/train
-OUTDIRVAL=$OUTDIR/val
 
 mkdir -p "$BASEDIR"/shuffleddata/$OUTDIR
 mkdir -p "$TMPDIR"/train
-mkdir -p "$TMPDIR"/val
 
 echo "Beginning shuffle at" $(date "+%Y-%m-%d %H:%M:%S")
 
 #set -x
 (
-    time python ./shuffle.py \
+    time "$PYTHON" ./shuffle.py \
          "$BASEDIR"/selfplay/ \
          -expand-window-per-row 0.4 \
          -taper-window-exponent 0.65 \
          -out-dir "$BASEDIR"/shuffleddata/$OUTDIRTRAIN \
          -out-tmp-dir "$TMPDIR"/train \
-         -approx-rows-per-out-file 70000 \
+         -approx-rows-per-out-file 10000 \
          -num-processes "$NTHREADS" \
          -batch-size "$BATCHSIZE" \
          -min-rows 60000 \
          -keep-target-rows 2100000 \
-         -only-include-md5-path-prop-lbound 0.00 \
-         -only-include-md5-path-prop-ubound 0.95 \
          -output-npz \
          "$@" \
-         2>&1 | tee "$BASEDIR"/shuffleddata/$OUTDIR/outtrain.txt &
-
-    wait
-)
-(
-    time python ./shuffle.py \
-         "$BASEDIR"/selfplay/ \
-         -expand-window-per-row 0.4 \
-         -taper-window-exponent 0.65 \
-         -out-dir "$BASEDIR"/shuffleddata/$OUTDIRVAL \
-         -out-tmp-dir "$TMPDIR"/val \
-         -approx-rows-per-out-file 70000 \
-         -num-processes "$NTHREADS" \
-         -batch-size "$BATCHSIZE" \
-         -min-rows 60000 \
-         -keep-target-rows 51200 \
-         -only-include-md5-path-prop-lbound 0.95 \
-         -only-include-md5-path-prop-ubound 1.00 \
-         -output-npz \
-         "$@" \
-         2>&1 | tee "$BASEDIR"/shuffleddata/$OUTDIR/outval.txt &
-
-    wait
+         2>&1 | tee "$BASEDIR"/shuffleddata/$OUTDIR/outtrain.txt
 )
 
 #set +x
 
-#Just in case, give a little time for nfs
-sleep 10
+# Publish the new shuffle without a gap for readers of current.
+"$PYTHON" - "$BASEDIR/shuffleddata" "$OUTDIR" <<'PY'
+from pathlib import Path
+import sys
 
-#rm if it already exists
-
-rm -rf "$BASEDIR"/shuffleddata/current_tmp
-ln -s $OUTDIR "$BASEDIR"/shuffleddata/current_tmp
-rm -rf $BASEDIR/shuffleddata/current
-mv -Tf "$BASEDIR"/shuffleddata/current_tmp "$BASEDIR"/shuffleddata/current
+directory = Path(sys.argv[1])
+temporary = directory / "current_tmp"
+temporary.unlink(missing_ok=True)
+temporary.symlink_to(sys.argv[2], target_is_directory=True)
+temporary.replace(directory / "current")
+PY
 
 
 
@@ -97,7 +78,30 @@ mv -Tf "$BASEDIR"/shuffleddata/current_tmp "$BASEDIR"/shuffleddata/current
 #This should be VERY conservative and allow plenty of time for the training to switch
 #to newer ones as they get generated.
 echo "Cleaning up any old dirs"
-find "$BASEDIR"/shuffleddata/ -mindepth 1 -maxdepth 1 -type d -mmin +120 | sort | head -n -5 | xargs --no-run-if-empty rm -r
+"$PYTHON" - "$BASEDIR"/shuffleddata <<'PY'
+import os
+import shutil
+import sys
+import time
+
+base = sys.argv[1]
+cutoff = time.time() - 120 * 60
+old_dirs = []
+for name in os.listdir(base):
+    path = os.path.join(base, name)
+    if os.path.islink(path) or not os.path.isdir(path):
+        continue
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        continue
+    if mtime < cutoff:
+        old_dirs.append((name, path))
+
+old_dirs.sort()
+for _, path in old_dirs[:-5]:
+    shutil.rmtree(path)
+PY
 
 echo "Finished shuffle at" $(date "+%Y-%m-%d %H:%M:%S")
 #Make a little space between shuffles

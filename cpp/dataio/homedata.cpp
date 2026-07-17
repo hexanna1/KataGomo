@@ -92,8 +92,14 @@ vector<string> HomeData::getDefaultFilesDirs() {
   if(count >= 0 && count < bufSize-1) {
     string exePath(result,count);
     const gfs::path path(gfs::u8path(exePath));
-    string exeDir = path.parent_path().u8string();
-    ret.push_back(exeDir);
+    const gfs::path exeDir = path.parent_path();
+#ifdef USE_NATIVE_BACKEND
+    // A published executable resolves through native/current to its runtime directory.
+    const gfs::path nativeDir = exeDir.parent_path();
+    if(nativeDir.filename() == "native" && Global::isPrefix(exeDir.filename().u8string(),"runtime."))
+      ret.push_back(nativeDir.parent_path().u8string());
+#endif
+    ret.push_back(exeDir.u8string());
   }
   ret.push_back(getHomeDataDir(false,""));
   return ret;
